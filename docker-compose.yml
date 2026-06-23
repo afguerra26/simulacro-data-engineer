@@ -1,0 +1,122 @@
+services:
+
+  # ──────────────────────────────────────────────
+  # 1) Base de datos de METADATA de Airflow
+  #    (guarda DAGs, runs, conexiones, usuarios de la UI, etc.)
+  # ──────────────────────────────────────────────
+  postgres-airflow:
+    image: postgres:15
+    container_name: postgres_airflow_meta
+    environment:
+      POSTGRES_USER: ${AIRFLOW_DB_USER}
+      POSTGRES_PASSWORD: ${AIRFLOW_DB_PASSWORD}
+      POSTGRES_DB: ${AIRFLOW_DB_NAME}
+    volumes:
+      - postgres_airflow_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${AIRFLOW_DB_USER}"]
+      interval: 5s
+      retries: 5
+
+  # ──────────────────────────────────────────────
+  # 2) Base de datos de NEGOCIO
+  #    (aquí es donde el DAG va a cargar usuarios_crm)
+  # ──────────────────────────────────────────────
+  postgres-business:
+    image: postgres:15
+    container_name: postgres_business
+    environment:
+      POSTGRES_USER: ${BUSINESS_DB_USER}
+      POSTGRES_PASSWORD: ${BUSINESS_DB_PASSWORD}
+      POSTGRES_DB: ${BUSINESS_DB_NAME}
+    ports:
+      - "5433:5432"   # puerto distinto al de metadata, para poder conectarte con un cliente SQL desde tu PC
+    volumes:
+      - postgres_business_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${BUSINESS_DB_USER}"]
+      interval: 5s
+      retries: 5
+
+  # ──────────────────────────────────────────────
+  # 3) Inicialización de Airflow (corre una vez y termina)
+  # ──────────────────────────────────────────────
+  airflow-init:
+    build: .
+    container_name: airflow_init
+    depends_on:
+      postgres-airflow:
+        condition: service_healthy
+      postgres-business:
+        condition: service_healthy
+    environment: &airflow-common-env
+      AIRFLOW__CORE__EXECUTOR: LocalExecutor
+      AIRFLOW__CORE__FERNET_KEY: ${AIRFLOW_FERNET_KEY}
+      AIRFLOW__DATABASE__SQL_ALCHEMY_CONN: postgresql+psycopg2://${AIRFLOW_DB_USER}:${AIRFLOW_DB_PASSWORD}@postgres-airflow/${AIRFLOW_DB_NAME}
+      AIRFLOW__CORE__LOAD_EXAMPLES: "false"
+      # Conexión a la BD de negocio, inyectada como "Airflow Connection" vía variable de entorno
+      AIRFLOW_CONN_POSTGRES_DESTINO: postgresql://${BUSINESS_DB_USER}:${BUSINESS_DB_PASSWORD}@postgres-business:5432/${BUSINESS_DB_NAME}
+    volumes:
+      - ./dags:/opt/airflow/dags
+      - ./logs:/opt/airflow/logs
+      - ./plugins:/opt/airflow/plugins
+      - ./data:/opt/airflow/data
+    entrypoint: /bin/bash
+    command:
+      - -c
+      - >
+        airflow db migrate &&
+        airflow users create
+        --username ${AIRFLOW_ADMIN_USER}
+        --firstname ${AIRFLOW_ADMIN_FIRSTNAME}
+        --lastname ${AIRFLOW_ADMIN_LASTNAME}
+        --role Admin
+        --email ${AIRFLOW_ADMIN_EMAIL}
+        --password ${AIRFLOW_ADMIN_PASSWORD}
+
+  # ──────────────────────────────────────────────
+  # 4) Webserver — interfaz visual en localhost:8080
+  # ──────────────────────────────────────────────
+  airflow-webserver:
+    build: .
+    container_name: airflow_webserver
+    depends_on:
+      airflow-init:
+        condition: service_completed_successfully
+    restart: always
+    ports:
+      - "8080:8080"
+    environment: *airflow-common-env
+    volumes:
+      - ./dags:/opt/airflow/dags
+      - ./logs:/opt/airflow/logs
+      - ./plugins:/opt/airflow/plugins
+      - ./data:/opt/airflow/data
+    command: webserver
+    healthcheck:
+      test: ["CMD", "curl", "--fail", "http://localhost:8080/health"]
+      interval: 30s
+      timeout: 10s
+      retries: 5
+
+  # ──────────────────────────────────────────────
+  # 5) Scheduler — detecta DAGs y dispara tareas
+  # ──────────────────────────────────────────────
+  airflow-scheduler:
+    build: .
+    container_name: airflow_scheduler
+    depends_on:
+      airflow-init:
+        condition: service_completed_successfully
+    restart: always
+    environment: *airflow-common-env
+    volumes:
+      - ./dags:/opt/airflow/dags
+      - ./logs:/opt/airflow/logs
+      - ./plugins:/opt/airflow/plugins
+      - ./data:/opt/airflow/data
+    command: scheduler
+
+volumes:
+  postgres_airflow_data:
+  postgres_business_data:
